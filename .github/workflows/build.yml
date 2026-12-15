@@ -208,6 +208,16 @@ jobs:
                       startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
                   }
                   button("Стоп") { stopService(Intent(this, BotService::class.java)) }
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  val leadLabel = TextView(this)
+                  fun lead() = prefs.getFloat("lead", Cfg.LEAD_SEC)
+                  fun refresh() { leadLabel.text = "Упреждение прыжка: %.2f c".format(lead()) }
+                  fun change(d: Float) {
+                      prefs.edit().putFloat("lead", (lead() + d).coerceIn(0.02f, 0.60f)).apply(); refresh()
+                  }
+                  root.addView(leadLabel); refresh()
+                  button("Прыгать РАНЬШЕ (+0.02)") { change(0.02f) }
+                  button("Прыгать ПОЗЖЕ (−0.02)") { change(-0.02f) }
                   button("Сохранить кадр для калибровки") {
                       startService(Intent(this, BotService::class.java).setAction(BotService.ACTION_SAVE))
                   }
@@ -280,7 +290,7 @@ jobs:
               const val SAVE_DELAY_MS = 5000L   // задержка перед сохранением кадра для калибровки
 
               // Когда прыгать
-              const val LEAD_SEC = 0.30f        // за сколько секунд до столкновения жмём прыжок
+              const val LEAD_SEC = 0.17f        // значение по умолчанию; меняется кнопками в приложении
               const val FALLBACK_DIST = 0.18f   // доля ширины экрана, пока скорость ещё не измерена
               const val COOLDOWN_MS = 600L      // пауза между прыжками
 
@@ -413,7 +423,7 @@ jobs:
 
                       val dist = (found - xFront).toFloat()
                       if (track >= Cfg.MIN_TRACK && speed >= Cfg.MIN_SPEED &&
-                          dist <= speed * Cfg.LEAD_SEC && now - lastJump > Cfg.COOLDOWN_MS) {
+                          dist <= speed * getSharedPreferences("cfg", MODE_PRIVATE).getFloat("lead", Cfg.LEAD_SEC) && now - lastJump > Cfg.COOLDOWN_MS) {
                           lastJump = now
                           JumpService.instance?.tap(screenW * Cfg.TAP_X, screenH * Cfg.TAP_Y)
                       }
