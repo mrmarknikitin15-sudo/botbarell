@@ -265,7 +265,7 @@ jobs:
               const val STRIP_Y0 = 0.635f       // верх полосы (по телу бочки, ниже дверей домов)
               const val STRIP_Y1 = 0.665f       // низ полосы
               const val PLAYER_FRONT_X = 0.36f  // правый край персонажа
-              const val SCAN_END_X = 0.95f      // как далеко вправо ищем
+              const val SCAN_END_X = 0.85f      // как далеко вправо ищем
 
               // Что считать бочкой (оттенок/насыщенность/яркость коричневого)
               const val HUE_MIN = 15f
@@ -274,6 +274,10 @@ jobs:
               const val VAL_MIN = 0.22f
               const val VAL_MAX = 0.80f
               const val MIN_HITS = 6            // сколько «бочковых» пикселей в колонке
+              const val MIN_RUN = 10            // сколько колонок подряд (по 2 px) = ширина бочки
+              const val MIN_SPEED = 80f         // бочка должна ехать влево быстрее, px/сек
+              const val MIN_TRACK = 3           // и так минимум столько кадров подряд
+              const val SAVE_DELAY_MS = 5000L   // задержка перед сохранением кадра для калибровки
 
               // Когда прыгать
               const val LEAD_SEC = 0.30f        // за сколько секунд до столкновения жмём прыжок
@@ -304,14 +308,15 @@ jobs:
               private var lastT = 0L
               private var speed = 0f          // px/сек в масштабированном кадре
               private var lastJump = 0L
-              @Volatile private var saveNext = false
+              @Volatile private var saveAt = 0L
+              private var track = 0
               private val hsv = FloatArray(3)
 
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   if (intent == null) return START_NOT_STICKY
-                  if (intent.action == ACTION_SAVE) { saveNext = true; return START_NOT_STICKY }
+                  if (intent.action == ACTION_SAVE) { saveAt = SystemClock.uptimeMillis() + Cfg.SAVE_DELAY_MS; return START_NOT_STICKY }
                   if (projection != null) return START_NOT_STICKY
 
                   val nm = getSystemService(NotificationManager::class.java)
@@ -368,9 +373,8 @@ jobs:
                       val xFront = (w * Cfg.PLAYER_FRONT_X).toInt()
                       val xEnd = (w * Cfg.SCAN_END_X).toInt()
 
-                      if (saveNext) { saveNext = false; saveDebug(buf, rowStride, px, y0, y1, xFront, xEnd) }
-
                       var found = -1
+                      var run = 0
                       var x = xFront
                       while (x < xEnd && found < 0) {
                           var hits = 0
@@ -382,23 +386,34 @@ jobs:
                                            buf.get(o + 2).toInt() and 0xff)) hits++
                               y += 2
                           }
-                          if (hits >= Cfg.MIN_HITS) found = x
+                          if (hits >= Cfg.MIN_HITS) run++ else run = 0
+                          if (run >= Cfg.MIN_RUN) found = x - (run - 1) * 2
                           x += 2
                       }
 
                       val now = SystemClock.uptimeMillis()
-                      if (found < 0) { lastX = -1; return }
 
-                      // скорость сближения с бочкой (сглаженная)
-                      if (lastX in 0..Int.MAX_VALUE && found < lastX && now > lastT) {
+                      if (saveAt != 0L && now >= saveAt) {
+                          saveAt = 0L
+                          saveDebug(buf, rowStride, px, y0, y1, xFront, xEnd, found)
+                      }
+
+                      if (found < 0) { lastX = -1; track = 0; speed = 0f; return }
+
+                      // скорость сближения с бочкой (сглаженная); нужно, чтобы она реально ехала влево
+                      if (lastX >= 0 && found < lastX && now > lastT && now - lastT < 200) {
                           val v = (lastX - found) * 1000f / (now - lastT)
                           speed = if (speed == 0f) v else speed * 0.8f + v * 0.2f
+                          track++
+                      } else if (lastX >= 0 && found > lastX + 20) {
+                          // это уже другой объект, начинаем заново
+                          speed = 0f; track = 0
                       }
                       lastX = found; lastT = now
 
                       val dist = (found - xFront).toFloat()
-                      val trigger = if (speed > 0f) speed * Cfg.LEAD_SEC else w * Cfg.FALLBACK_DIST
-                      if (dist <= trigger && now - lastJump > Cfg.COOLDOWN_MS) {
+                      if (track >= Cfg.MIN_TRACK && speed >= Cfg.MIN_SPEED &&
+                          dist <= speed * Cfg.LEAD_SEC && now - lastJump > Cfg.COOLDOWN_MS) {
                           lastJump = now
                           JumpService.instance?.tap(screenW * Cfg.TAP_X, screenH * Cfg.TAP_Y)
                       }
@@ -409,7 +424,7 @@ jobs:
 
               /** Сохраняет кадр с нарисованной зелёной рамкой поиска: проверьте, что она лежит на бочке. */
               private fun saveDebug(buf: java.nio.ByteBuffer, rowStride: Int, px: Int,
-                                    y0: Int, y1: Int, xFront: Int, xEnd: Int) {
+                                    y0: Int, y1: Int, xFront: Int, xEnd: Int, found: Int) {
                   val full = Bitmap.createBitmap(rowStride / px, h, Bitmap.Config.ARGB_8888)
                   buf.rewind(); full.copyPixelsFromBuffer(buf)
                   val bmp = Bitmap.createBitmap(full, 0, 0, w, h).copy(Bitmap.Config.ARGB_8888, true)
@@ -417,6 +432,8 @@ jobs:
                       xFront.toFloat(), y0.toFloat(), xEnd.toFloat(), y1.toFloat(),
                       Paint().apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = 3f }
                   )
+                  if (found >= 0) Canvas(bmp).drawLine(found.toFloat(), y0.toFloat() - 40, found.toFloat(), y1.toFloat() + 40,
+                      Paint().apply { color = Color.RED; strokeWidth = 4f })
                   val f = File(getExternalFilesDir(null), "frame.png")
                   f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
               }
