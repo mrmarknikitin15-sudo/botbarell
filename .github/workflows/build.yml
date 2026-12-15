@@ -1,0 +1,444 @@
+name: Build BarrelBot APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_BB'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "BarrelBot"
+          include(":app")
+          EOF_BB
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_BB'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_BB
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_BB'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_BB
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF_BB'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.barrelbot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.barrelbot"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_BB
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_BB'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="BarrelBot"
+                  android:theme="@android:style/Theme.Material.Light">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".JumpService"
+                      android:exported="true"
+                      android:label="BarrelBot: прыжок"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_BB
+          mkdir -p $(dirname app/src/main/res/values/strings.xml)
+          cat > app/src/main/res/values/strings.xml <<'EOF_BB'
+          <resources>
+              <string name="a11y_desc">Нужна, чтобы бот мог нажимать на экран (прыжок).</string>
+          </resources>
+          EOF_BB
+          mkdir -p $(dirname app/src/main/res/xml/accessibility_config.xml)
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF_BB'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/a11y_desc"
+              android:notificationTimeout="100" />
+          EOF_BB
+          mkdir -p $(dirname app/src/main/java/com/example/barrelbot/JumpService.kt)
+          cat > app/src/main/java/com/example/barrelbot/JumpService.kt <<'EOF_BB'
+          package com.example.barrelbot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.view.accessibility.AccessibilityEvent
+
+          /** Умеет только одно: делать короткий тап в заданной точке экрана. */
+          class JumpService : AccessibilityService() {
+
+              companion object {
+                  @Volatile var instance: JumpService? = null
+              }
+
+              override fun onServiceConnected() { instance = this }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun tap(x: Float, y: Float) {
+                  val path = Path().apply { moveTo(x, y) }
+                  val stroke = GestureDescription.StrokeDescription(path, 0, 40)
+                  dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+              }
+          }
+          EOF_BB
+          mkdir -p $(dirname app/src/main/java/com/example/barrelbot/MainActivity.kt)
+          cat > app/src/main/java/com/example/barrelbot/MainActivity.kt <<'EOF_BB'
+          package com.example.barrelbot
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private val reqCapture = 1
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  fun button(title: String, action: () -> Unit) {
+                      root.addView(Button(this).apply {
+                          text = title
+                          setOnClickListener { action() }
+                      })
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "1) Включите «BarrelBot: прыжок» в спец. возможностях.\n" +
+                          "2) Нажмите «Старт», разрешите запись экрана.\n" +
+                          "3) Откройте игру в Telegram и играйте — бот прыгает сам."
+                  })
+                  button("1. Спец. возможности") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  button("2. Старт") {
+                      val mpm = getSystemService(MediaProjectionManager::class.java)
+                      startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+                  }
+                  button("Стоп") { stopService(Intent(this, BotService::class.java)) }
+                  button("Сохранить кадр для калибровки") {
+                      startService(Intent(this, BotService::class.java).setAction(BotService.ACTION_SAVE))
+                  }
+                  setContentView(root)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == reqCapture && resultCode == RESULT_OK && data != null) {
+                      startForegroundService(
+                          Intent(this, BotService::class.java)
+                              .putExtra("code", resultCode)
+                              .putExtra("data", data)
+                      )
+                  }
+              }
+          }
+          EOF_BB
+          mkdir -p $(dirname app/src/main/java/com/example/barrelbot/BotService.kt)
+          cat > app/src/main/java/com/example/barrelbot/BotService.kt <<'EOF_BB'
+          package com.example.barrelbot
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.SystemClock
+          import android.view.WindowManager
+          import java.io.File
+
+          /**
+           * Снимает экран, ищет бочку перед персонажем и тапает, когда она подъехала на нужное расстояние.
+           * Все настройки — в object Cfg ниже. Если бот прыгает рано/поздно или не видит бочку — крутите их.
+           */
+          object Cfg {
+              const val SCALE = 0.5f            // во сколько раз уменьшаем кадр (скорость обработки)
+
+              // Полоса поиска бочки (доли высоты/ширины экрана), подобрано по видео 1080x2340
+              const val STRIP_Y0 = 0.635f       // верх полосы (по телу бочки, ниже дверей домов)
+              const val STRIP_Y1 = 0.665f       // низ полосы
+              const val PLAYER_FRONT_X = 0.36f  // правый край персонажа
+              const val SCAN_END_X = 0.95f      // как далеко вправо ищем
+
+              // Что считать бочкой (оттенок/насыщенность/яркость коричневого)
+              const val HUE_MIN = 15f
+              const val HUE_MAX = 42f
+              const val SAT_MIN = 0.40f
+              const val VAL_MIN = 0.22f
+              const val VAL_MAX = 0.80f
+              const val MIN_HITS = 6            // сколько «бочковых» пикселей в колонке
+
+              // Когда прыгать
+              const val LEAD_SEC = 0.30f        // за сколько секунд до столкновения жмём прыжок
+              const val FALLBACK_DIST = 0.18f   // доля ширины экрана, пока скорость ещё не измерена
+              const val COOLDOWN_MS = 600L      // пауза между прыжками
+
+              // Куда тапать (любое безопасное место, не кнопки сверху)
+              const val TAP_X = 0.5f
+              const val TAP_Y = 0.55f
+          }
+
+          class BotService : Service() {
+
+              companion object { const val ACTION_SAVE = "com.example.barrelbot.SAVE" }
+
+              private var projection: MediaProjection? = null
+              private var display: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private lateinit var thread: HandlerThread
+              private lateinit var handler: Handler
+
+              private var screenW = 0
+              private var screenH = 0
+              private var w = 0
+              private var h = 0
+
+              private var lastX = -1
+              private var lastT = 0L
+              private var speed = 0f          // px/сек в масштабированном кадре
+              private var lastJump = 0L
+              @Volatile private var saveNext = false
+              private val hsv = FloatArray(3)
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent == null) return START_NOT_STICKY
+                  if (intent.action == ACTION_SAVE) { saveNext = true; return START_NOT_STICKY }
+                  if (projection != null) return START_NOT_STICKY
+
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("bot", "BarrelBot", NotificationManager.IMPORTANCE_LOW))
+                  val notif = Notification.Builder(this, "bot")
+                      .setContentTitle("BarrelBot работает")
+                      .setContentText("Чтобы остановить — откройте приложение и нажмите «Стоп»")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .build()
+                  startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+                  val code = intent.getIntExtra("code", 0)
+                  @Suppress("DEPRECATION")
+                  val data = intent.getParcelableExtra<Intent>("data") ?: return START_NOT_STICKY
+
+                  thread = HandlerThread("bot").also { it.start() }
+                  handler = Handler(thread.looper)
+
+                  val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+                  screenW = bounds.width(); screenH = bounds.height()
+                  w = (screenW * Cfg.SCALE).toInt(); h = (screenH * Cfg.SCALE).toInt()
+
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  projection = mpm.getMediaProjection(code, data).also { p ->
+                      p.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() { stopSelf() }
+                      }, handler)
+                      reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                      display = p.createVirtualDisplay(
+                          "bot", w, h, resources.displayMetrics.densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler
+                      )
+                      reader!!.setOnImageAvailableListener({ process(it) }, handler)
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun isBarrel(r: Int, g: Int, b: Int): Boolean {
+                  Color.RGBToHSV(r, g, b, hsv)
+                  return hsv[0] in Cfg.HUE_MIN..Cfg.HUE_MAX &&
+                      hsv[1] >= Cfg.SAT_MIN && hsv[2] in Cfg.VAL_MIN..Cfg.VAL_MAX
+              }
+
+              private fun process(r: ImageReader) {
+                  val img = r.acquireLatestImage() ?: return
+                  try {
+                      val plane = img.planes[0]
+                      val buf = plane.buffer
+                      val rowStride = plane.rowStride
+                      val px = plane.pixelStride
+
+                      val y0 = (h * Cfg.STRIP_Y0).toInt()
+                      val y1 = (h * Cfg.STRIP_Y1).toInt()
+                      val xFront = (w * Cfg.PLAYER_FRONT_X).toInt()
+                      val xEnd = (w * Cfg.SCAN_END_X).toInt()
+
+                      if (saveNext) { saveNext = false; saveDebug(buf, rowStride, px, y0, y1, xFront, xEnd) }
+
+                      var found = -1
+                      var x = xFront
+                      while (x < xEnd && found < 0) {
+                          var hits = 0
+                          var y = y0
+                          while (y < y1) {
+                              val o = y * rowStride + x * px
+                              if (isBarrel(buf.get(o).toInt() and 0xff,
+                                           buf.get(o + 1).toInt() and 0xff,
+                                           buf.get(o + 2).toInt() and 0xff)) hits++
+                              y += 2
+                          }
+                          if (hits >= Cfg.MIN_HITS) found = x
+                          x += 2
+                      }
+
+                      val now = SystemClock.uptimeMillis()
+                      if (found < 0) { lastX = -1; return }
+
+                      // скорость сближения с бочкой (сглаженная)
+                      if (lastX in 0..Int.MAX_VALUE && found < lastX && now > lastT) {
+                          val v = (lastX - found) * 1000f / (now - lastT)
+                          speed = if (speed == 0f) v else speed * 0.8f + v * 0.2f
+                      }
+                      lastX = found; lastT = now
+
+                      val dist = (found - xFront).toFloat()
+                      val trigger = if (speed > 0f) speed * Cfg.LEAD_SEC else w * Cfg.FALLBACK_DIST
+                      if (dist <= trigger && now - lastJump > Cfg.COOLDOWN_MS) {
+                          lastJump = now
+                          JumpService.instance?.tap(screenW * Cfg.TAP_X, screenH * Cfg.TAP_Y)
+                      }
+                  } finally {
+                      img.close()
+                  }
+              }
+
+              /** Сохраняет кадр с нарисованной зелёной рамкой поиска: проверьте, что она лежит на бочке. */
+              private fun saveDebug(buf: java.nio.ByteBuffer, rowStride: Int, px: Int,
+                                    y0: Int, y1: Int, xFront: Int, xEnd: Int) {
+                  val full = Bitmap.createBitmap(rowStride / px, h, Bitmap.Config.ARGB_8888)
+                  buf.rewind(); full.copyPixelsFromBuffer(buf)
+                  val bmp = Bitmap.createBitmap(full, 0, 0, w, h).copy(Bitmap.Config.ARGB_8888, true)
+                  Canvas(bmp).drawRect(
+                      xFront.toFloat(), y0.toFloat(), xEnd.toFloat(), y1.toFloat(),
+                      Paint().apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = 3f }
+                  )
+                  val f = File(getExternalFilesDir(null), "frame.png")
+                  f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+              }
+
+              override fun onDestroy() {
+                  display?.release(); reader?.close(); projection?.stop()
+                  if (::thread.isInitialized) thread.quitSafely()
+                  super.onDestroy()
+              }
+          }
+          EOF_BB
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BarrelBot-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish release with APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "BarrelBot build ${{ github.run_number }}" --notes "Debug APK"
